@@ -1,0 +1,10 @@
+[project]
+name = "snmpc"
+version = "0.1.0"
+description = "Community-string checks for an SNMP request pipeline"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"
