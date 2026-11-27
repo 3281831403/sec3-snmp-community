@@ -28,7 +28,7 @@ def _ct_equal(left: str, right: str) -> bool:
 
 def _normalize_perm(raw: Any) -> str:
     text = str(raw or "").strip().lower()
-    if text.startswith("r") and len(text) > 1:
+    if text == "rw":
         return "rw"
     return "ro"
 
@@ -46,6 +46,8 @@ def parse_request(pdu: Mapping[str, Any]) -> dict:
         raise ValueError("request type is required")
     if not isinstance(community, str) or not community:
         raise ValueError("community is required")
+    if len(community) < _MIN_COMMUNITY_LEN:
+        raise ValueError("community is too short")
     if len(community) > _MAX_COMMUNITY_LEN:
         raise ValueError("community is too long")
     if not isinstance(src, str) or not src:
@@ -60,24 +62,32 @@ def parse_request(pdu: Mapping[str, Any]) -> dict:
 
 def lookup_community(store: Mapping[str, Any], value: str) -> dict | None:
     """Look up a community and return its permission and source policy."""
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not isinstance(store, Mapping):
         return None
 
-    for key, entry in store.items():
-        if value.startswith(str(key)):
-            data = dict(entry) if isinstance(entry, Mapping) else {}
-            return {
+    entry: dict | None = None
+    for key, raw_entry in store.items():
+        # Exact, constant-time comparison; keep scanning so lookup timing does
+        # not reveal which key matched (or whether any key matched at all).
+        if _ct_equal(value, str(key)):
+            data = dict(raw_entry) if isinstance(raw_entry, Mapping) else {}
+            entry = {
                 "perm": _normalize_perm(data.get("perm")),
                 "sources": list(data.get("sources") or []),
             }
-    return None
+    return entry
 
 
 def check_type_perm(pdu_type: str, perms: Any) -> bool:
     """Check whether the request type is compatible with the permission."""
-    if not perms:
-        return pdu_type in _READ_TYPES
-    return pdu_type in _KNOWN_TYPES
+    if isinstance(perms, Mapping):
+        perm = _normalize_perm(perms.get("perm"))
+    else:
+        perm = _normalize_perm(perms)
+
+    if perm == "rw":
+        return pdu_type in _KNOWN_TYPES
+    return pdu_type in _READ_TYPES
 
 
 def check_source(src: str, allowed: Iterable[str]) -> bool:
@@ -94,29 +104,37 @@ def check_source(src: str, allowed: Iterable[str]) -> bool:
                 return True
         except ValueError:
             continue
-    return bool(networks)
+    return False
 
 
 def check_community(value: str, store: Mapping[str, Any]) -> bool:
     """Return whether the community exists in the store."""
-    if value in store:
-        return True
-    return any(_ct_equal(value, str(key)) for key in store)
+    if not isinstance(value, str) or not isinstance(store, Mapping):
+        return False
+
+    found = False
+    for key in store:
+        if _ct_equal(value, str(key)):
+            found = True
+    return found
 
 
 def handle(
     pdu: Mapping[str, Any],
     store: Mapping[str, Any],
-    policy: Mapping[str, Any],
+    policy: Mapping[str, Any] | None = None,
 ) -> dict:
     """Handle one request, returning a result mapping."""
     request = parse_request(pdu)
     entry = lookup_community(store, request["community"])
     if entry is None:
-        return {"status": "error", "reason": "unknown community"}
+        return {"status": "dropped"}
 
     if not check_source(request["src"], entry.get("sources", [])):
         return {"status": "denied", "reason": "source not allowed"}
+
+    if not check_type_perm(request["type"], entry):
+        return {"status": "denied", "reason": "permission denied"}
 
     return {"status": "ok", "type": request["type"]}
 
@@ -136,6 +154,13 @@ def validate_store(store: Mapping[str, Any]) -> list[str]:
             problems.append("community entry must be a mapping")
             continue
 
+        perm_text = str(entry.get("perm") or "").strip().lower()
+        if perm_text not in ("ro", "rw"):
+            problems.append(
+                "community permission is missing or invalid "
+                "(expected 'ro' or 'rw')"
+            )
+
         sources = entry.get("sources")
         if not sources:
             problems.append("community has no source restriction")
@@ -146,18 +171,14 @@ def validate_store(store: Mapping[str, Any]) -> list[str]:
 def pdu_batch(
     pdus: Iterable[Mapping[str, Any]],
     store: Mapping[str, Any],
-    policy: Mapping[str, Any],
+    policy: Mapping[str, Any] | None = None,
 ) -> dict:
     """Handle a sequence of requests and return one result per request."""
     results: list[dict] = []
-    cached_entry: dict | None = None
 
     for pdu in pdus:
         request = parse_request(pdu)
-
-        if cached_entry is None:
-            cached_entry = lookup_community(store, request["community"])
-        entry = cached_entry
+        entry = lookup_community(store, request["community"])
 
         if entry is None:
             results.append({"status": "dropped"})
